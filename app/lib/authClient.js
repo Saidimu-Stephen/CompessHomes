@@ -4,16 +4,94 @@
 import { useCallback, useEffect, useState } from "react";
 import { useSession, signOut } from "next-auth/react";
 
-const AUTH_EVENT = "sherry-auth-change";
-const STUDIO_EVENT = "sherry-studio-auth-change";
-export const LAST_ACTIVITY_KEY = "sherry_last_activity";
+const AUTH_EVENT = "tavani-auth-change";
+const STUDIO_EVENT = "tavani-studio-auth-change";
+export const LAST_ACTIVITY_KEY = "tavani_last_activity";
 export const INACTIVITY_TIMEOUT_MS = 2 * 60 * 1000; // 2 minutes
 export const INACTIVITY_WARNING_MS = 30 * 1000; // Show warning in final 30 seconds
+
+const memoryStorage =
+  typeof globalThis !== "undefined"
+    ? (globalThis.__tavaniAuthMemory = globalThis.__tavaniAuthMemory || {})
+    : {};
+
+function safeGetItem(key) {
+  if (typeof window === "undefined") return null;
+  try {
+    const val = localStorage.getItem(key);
+    if (val !== null) return val;
+  } catch {
+    // Fall back to memory storage
+  }
+  return Object.prototype.hasOwnProperty.call(memoryStorage, key)
+    ? memoryStorage[key]
+    : null;
+}
+
+function safeSetItem(key, value) {
+  memoryStorage[key] = String(value);
+  if (typeof window === "undefined") return false;
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function safeRemoveItem(key) {
+  delete memoryStorage[key];
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Ignore
+  }
+}
+
+export function getAuthHeaders(preferStudio = false) {
+  if (typeof window === "undefined") return {};
+  try {
+    if (preferStudio) {
+      const studioRaw = safeGetItem("studioAuth");
+      if (studioRaw) {
+        const parsed = JSON.parse(studioRaw);
+        if (parsed?.token) {
+          return { Authorization: `Bearer ${parsed.token}` };
+        }
+      }
+    }
+    const rawToken = safeGetItem("token");
+    if (rawToken) {
+      let parsedToken = rawToken;
+      try {
+        parsedToken = JSON.parse(rawToken);
+      } catch {
+        // Use raw string if not JSON-wrapped
+      }
+      if (typeof parsedToken === "string" && parsedToken.trim()) {
+        return { Authorization: `Bearer ${parsedToken.trim()}` };
+      }
+    }
+    if (!preferStudio) {
+      const studioRaw = safeGetItem("studioAuth");
+      if (studioRaw) {
+        const parsed = JSON.parse(studioRaw);
+        if (parsed?.token) {
+          return { Authorization: `Bearer ${parsed.token}` };
+        }
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return {};
+}
 
 export function getLastActivity() {
   if (typeof window === "undefined") return Date.now();
   try {
-    const raw = localStorage.getItem(LAST_ACTIVITY_KEY);
+    const raw = safeGetItem(LAST_ACTIVITY_KEY);
     const ts = raw ? Number(raw) : 0;
     return Number.isFinite(ts) && ts > 0 ? ts : 0;
   } catch {
@@ -23,20 +101,12 @@ export function getLastActivity() {
 
 export function touchSessionActivity() {
   if (typeof window === "undefined") return;
-  try {
-    localStorage.setItem(LAST_ACTIVITY_KEY, String(Date.now()));
-  } catch {
-    // Ignore storage quota errors
-  }
+  safeSetItem(LAST_ACTIVITY_KEY, String(Date.now()));
 }
 
 export function clearLastActivity() {
   if (typeof window === "undefined") return;
-  try {
-    localStorage.removeItem(LAST_ACTIVITY_KEY);
-  } catch {
-    // Ignore
-  }
+  safeRemoveItem(LAST_ACTIVITY_KEY);
 }
 
 export function isSessionIdleExpired() {
@@ -49,22 +119,24 @@ export function isSessionIdleExpired() {
 export function readStoredUser() {
   if (typeof window === "undefined") return null;
   try {
-    const token = localStorage.getItem("token");
-    const raw = localStorage.getItem("userData");
+    const token = safeGetItem("token");
+    const raw = safeGetItem("userData");
     if (!token || !raw) return null;
 
     if (isSessionIdleExpired()) {
-      localStorage.removeItem("token");
-      localStorage.removeItem("userData");
-      localStorage.removeItem("refreshed");
+      safeRemoveItem("token");
+      safeRemoveItem("userData");
+      safeRemoveItem("refreshed");
+      clearLastActivity();
       return null;
     }
 
     const parsed = JSON.parse(raw);
     if (parsed?.expiry && Date.now() > parsed.expiry) {
-      localStorage.removeItem("token");
-      localStorage.removeItem("userData");
-      localStorage.removeItem("refreshed");
+      safeRemoveItem("token");
+      safeRemoveItem("userData");
+      safeRemoveItem("refreshed");
+      clearLastActivity();
       return null;
     }
     return parsed?.userData || null;
@@ -76,12 +148,21 @@ export function readStoredUser() {
 export function saveStoredAuth(token, userData) {
   if (typeof window === "undefined") return;
   const expiryTime = Date.now() + 1000 * 60 * 60 * 12; // 12 hours max cap
-  localStorage.setItem(
+  const ok = safeSetItem(
     "userData",
     JSON.stringify({ userData, expiry: expiryTime })
   );
-  localStorage.setItem("token", JSON.stringify(token));
-  localStorage.setItem("refreshed", "true");
+  if (!ok && userData?.avatar) {
+    safeSetItem(
+      "userData",
+      JSON.stringify({
+        userData: { ...userData, avatar: "" },
+        expiry: expiryTime,
+      })
+    );
+  }
+  safeSetItem("token", JSON.stringify(token));
+  safeSetItem("refreshed", "true");
   touchSessionActivity();
   window.dispatchEvent(new Event(AUTH_EVENT));
 }
@@ -89,12 +170,12 @@ export function saveStoredAuth(token, userData) {
 export function updateStoredUser(partial) {
   if (typeof window === "undefined") return;
   try {
-    const raw = localStorage.getItem("userData");
+    const raw = safeGetItem("userData");
     if (!raw) return;
     const parsed = JSON.parse(raw);
     if (parsed?.userData) {
       parsed.userData = { ...parsed.userData, ...partial };
-      localStorage.setItem("userData", JSON.stringify(parsed));
+      safeSetItem("userData", JSON.stringify(parsed));
       touchSessionActivity();
       window.dispatchEvent(new Event(AUTH_EVENT));
     }
@@ -105,26 +186,28 @@ export function updateStoredUser(partial) {
 
 export function clearStoredAuth() {
   if (typeof window === "undefined") return;
-  localStorage.removeItem("token");
-  localStorage.removeItem("userData");
-  localStorage.removeItem("refreshed");
+  safeRemoveItem("token");
+  safeRemoveItem("userData");
+  safeRemoveItem("refreshed");
   window.dispatchEvent(new Event(AUTH_EVENT));
 }
 
 export function readStudioAuth() {
   if (typeof window === "undefined") return null;
   try {
-    const raw = localStorage.getItem("studioAuth");
+    const raw = safeGetItem("studioAuth");
     if (!raw) return null;
 
     if (isSessionIdleExpired()) {
-      localStorage.removeItem("studioAuth");
+      safeRemoveItem("studioAuth");
+      clearLastActivity();
       return null;
     }
 
     const parsed = JSON.parse(raw);
     if (parsed?.expiry && Date.now() > parsed.expiry) {
-      localStorage.removeItem("studioAuth");
+      safeRemoveItem("studioAuth");
+      clearLastActivity();
       return null;
     }
     if (!parsed?.token || !parsed?.userData) return null;
@@ -137,10 +220,20 @@ export function readStudioAuth() {
 export function saveStudioAuth(token, userData) {
   if (typeof window === "undefined") return;
   const expiryTime = Date.now() + 1000 * 60 * 60 * 12;
-  localStorage.setItem(
+  const ok = safeSetItem(
     "studioAuth",
     JSON.stringify({ token, userData, expiry: expiryTime })
   );
+  if (!ok && userData?.avatar) {
+    safeSetItem(
+      "studioAuth",
+      JSON.stringify({
+        token,
+        userData: { ...userData, avatar: "" },
+        expiry: expiryTime,
+      })
+    );
+  }
   touchSessionActivity();
   window.dispatchEvent(new Event(STUDIO_EVENT));
 }
@@ -148,12 +241,12 @@ export function saveStudioAuth(token, userData) {
 export function updateStudioUser(partial) {
   if (typeof window === "undefined") return;
   try {
-    const raw = localStorage.getItem("studioAuth");
+    const raw = safeGetItem("studioAuth");
     if (!raw) return;
     const parsed = JSON.parse(raw);
     if (parsed?.userData) {
       parsed.userData = { ...parsed.userData, ...partial };
-      localStorage.setItem("studioAuth", JSON.stringify(parsed));
+      safeSetItem("studioAuth", JSON.stringify(parsed));
       touchSessionActivity();
       window.dispatchEvent(new Event(STUDIO_EVENT));
     }
@@ -164,7 +257,7 @@ export function updateStudioUser(partial) {
 
 export function clearStudioAuth() {
   if (typeof window === "undefined") return;
-  localStorage.removeItem("studioAuth");
+  safeRemoveItem("studioAuth");
   window.dispatchEvent(new Event(STUDIO_EVENT));
 }
 
@@ -174,7 +267,9 @@ export function useAuthUser() {
   const [hydrated, setHydrated] = useState(false);
 
   const syncLocal = useCallback(() => {
-    setLocalUser(readStoredUser());
+    const stored = readStoredUser();
+    const studio = stored ? null : readStudioAuth()?.userData || null;
+    setLocalUser(stored || studio);
     setHydrated(true);
   }, []);
 
@@ -182,9 +277,11 @@ export function useAuthUser() {
     syncLocal();
     const onAuthChange = () => syncLocal();
     window.addEventListener(AUTH_EVENT, onAuthChange);
+    window.addEventListener(STUDIO_EVENT, onAuthChange);
     window.addEventListener("storage", onAuthChange);
     return () => {
       window.removeEventListener(AUTH_EVENT, onAuthChange);
+      window.removeEventListener(STUDIO_EVENT, onAuthChange);
       window.removeEventListener("storage", onAuthChange);
     };
   }, [syncLocal]);
@@ -229,7 +326,7 @@ export function useAuthUser() {
     fullName,
     hasNextAuthSession: Boolean(session),
     isAuthenticated: Boolean(user),
-    hydrated: hydrated && status !== "loading",
+    hydrated: hydrated && (Boolean(localUser) || status !== "loading"),
     logout,
   };
 }
